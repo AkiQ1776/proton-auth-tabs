@@ -1,0 +1,739 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 AkiQ1776
+"""Tab bar for Proton Authenticator: each account gets its own data folders, and
+switching tabs restarts the app (it allows one copy at a time)."""
+import fcntl
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+
+sys.dont_write_bytecode = True
+os.environ["GDK_BACKEND"] = "x11"  # same backend as the app, so positions match
+
+import pat_core as core  # noqa: E402
+
+PACKAGES = {
+    "Arch": "sudo pacman -S --needed python python-gobject gtk3 xdotool xorg-xprop",
+    "Debian/Ubuntu": "sudo apt install python3 python3-gi gir1.2-gtk-3.0 xdotool x11-utils",
+    "Fedora": "sudo dnf install python3 python3-gobject gtk3 xdotool xprop",
+}
+
+
+def install_help():
+    return "Install the needed packages:\n" + "\n".join(
+        f"  {name}: {cmd}" for name, cmd in PACKAGES.items())
+
+
+def fail(message):
+    """Show a problem even when started from the menu, then exit."""
+    print(message, file=sys.stderr)
+    if not sys.stderr.isatty():
+        for cmd in (["zenity", "--error", "--no-markup", "--text", message],
+                    ["kdialog", "--error", message],
+                    ["notify-send", "Proton Authenticator tabs", message]):
+            if shutil.which(cmd[0]):
+                subprocess.run(cmd)
+                break
+    raise SystemExit(1)
+
+
+try:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import Gtk, GLib, Gdk, GdkX11, Pango
+except (ImportError, ValueError):
+    fail("Python GTK 3 support is missing.\n" + install_help())
+
+BAR_H = 38
+COVER_MS = 1200  # how long the snapshot stays after the new window appears
+EDGE = 10
+
+CSS = b"""
+window.pat-bar { background: #16141c; color: #ffffff; }
+.pat-bar button { border-radius: 8px; border: none; padding: 3px 9px; min-height: 0; min-width: 0;
+         background: transparent; color: alpha(currentColor, 0.75); box-shadow: none; }
+.pat-bar button:checked { background: #6d4aff; color: #ffffff; }
+.pat-bar button:hover { background: alpha(#ffffff, 0.08); }
+.pat-bar button:checked:hover { background: #7c5cff; }
+.pat-bar button.ctl { padding: 3px 10px; border-radius: 6px; }
+.pat-bar button.upd { background: #2f9e5b; color: #ffffff; }
+.pat-bar button.upd:hover { background: #38b56a; }
+.pat-bar button.ctl.close:hover { background: #e5484d; color: #ffffff; }
+"""
+
+
+def theme_css(rgb):
+    """Bar colors taken from the app's own top edge so it reads as one window."""
+    r, g, b = rgb
+    fg = "#ffffff" if (r * 299 + g * 587 + b * 114) / 1000 < 140 else "#1c1b22"
+    return (f"window.pat-bar {{ background: rgb({r},{g},{b}); color: {fg}; }}"
+            f" .pat-bar button {{ color: alpha({fg}, 0.75); }}"
+            f" .pat-bar button:checked {{ color: #ffffff; }}").encode()
+
+
+def run(*args):
+    return subprocess.run(list(args), capture_output=True, text=True)
+
+
+def xdo(*args):
+    r = run("xdotool", *args)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def arch_based(path="/etc/os-release"):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
+    except OSError:
+        return False
+    words = " ".join(data.get(k, "") for k in ("ID", "ID_LIKE")).replace('"', "").replace("'", "")
+    return "arch" in words.split()
+
+
+def find_updater():
+    """The optional updater, only on Arch-based systems with the matching package."""
+    if not arch_based() or not shutil.which("pacman"):
+        return None
+    path = shutil.which("proton-auth-update") or os.path.expanduser("~/.local/bin/proton-auth-update")
+    if not os.access(path, os.X_OK) or run("pacman", "-Q", "proton-authenticator-bin").returncode:
+        return None
+    return path
+
+
+def find_app():
+    path = os.environ.get("PROTON_AUTH_TABS_APP") or shutil.which(core.APP_NAME)
+    if path and os.access(path, os.X_OK) and "/flatpak/" not in os.path.realpath(path):
+        return os.path.abspath(path)
+    return None
+
+
+class Bar(Gtk.Window):
+    def __init__(self, app, store, updater):
+        super().__init__(title="Proton Authenticator tabs")
+        self.app, self.store, self.updater = app, store, updater
+        self.get_style_context().add_class("pat-bar")
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        self.set_default_size(420, BAR_H)
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.theme = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), self.theme, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.theme_rgb = None
+        self.parent_xid = None
+        self.restore_geo = None
+        self.cover, self.cover_seen = None, 0
+        self.pending_pos, self.pos_ticks = None, 0
+        self.adopt_tries = 0
+        self.drag = self.drag_target = None
+        self.proc = None
+        self.busy = False  # menu or dialog open: keep the bar visible
+        self.updating = False
+        self.switching = False
+        self.missing = 0
+        self.new_version = None
+
+        outer = Gtk.Box(spacing=0)
+        left = Gtk.Box(spacing=2, margin_start=6, margin_top=5, margin_bottom=5)
+        self.back = self.control("\u2039", "back", lambda *_: self.scroll_tabs(-1), "Earlier tabs")
+        self.forward = self.control("\u203a", "fwd", lambda *_: self.scroll_tabs(1), "Later tabs")
+        self.box = Gtk.Box(spacing=4)
+        self.scroller = Gtk.ScrolledWindow()
+        # EXTERNAL: scrollable, without a scrollbar eating the bar's height
+        self.scroller.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        self.scroller.set_min_content_width(80)
+        self.scroller.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.scroller.connect("scroll-event", self.on_wheel)
+        self.scroller.add(self.box)
+        adj = self.scroller.get_hadjustment()
+        # the open tab stays in view when tabs or the bar change size
+        adj.connect("changed", lambda *_: GLib.idle_add(self.reveal_current))
+        adj.connect("value-changed", self.update_arrows)
+        for button in (self.back, self.forward):
+            button.set_no_show_all(True)
+        left.pack_start(self.back, False, False, 0)
+        left.pack_start(self.scroller, True, True, 0)
+        left.pack_start(self.forward, False, False, 0)
+        self.plus = self.control("+", "add", self.add_tab, "Add an account tab")
+        self.more = self.control("\u22ef", "more", self.more_menu, "Rename or remove this tab")
+        left.pack_start(self.plus, False, False, 0)
+        left.pack_start(self.more, False, False, 0)
+        outer.pack_start(left, True, True, 0)
+
+        ctl = Gtk.Box(spacing=2, margin_end=6, margin_top=5, margin_bottom=5)
+        self.upd = self.control("\u2b06 Update", "upd", self.do_update)
+        self.upd.set_no_show_all(True)  # shown only when Proton has a newer version
+        ctl.pack_start(self.upd, False, False, 6)
+        for text, cls, cb, tip in (("\u2013", "min", self.do_min, "Minimize"),
+                                   ("\u25a1", "max", self.do_max, "Maximize"),
+                                   ("\u2715", "close", lambda *_: self.destroy(), "Close")):
+            ctl.pack_start(self.control(text, cls, cb, tip), False, False, 0)
+        outer.pack_end(ctl, False, False, 0)
+
+        handle = Gtk.EventBox()  # empty bar area: drag to move, edges to resize
+        handle.set_visible_window(False)
+        handle.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                          | Gdk.EventMask.POINTER_MOTION_MASK)
+        handle.connect("button-press-event", self.drag_start)
+        handle.connect("motion-notify-event", self.drag_motion)
+        handle.connect("button-release-event", self.drag_end)
+        handle.add(outer)
+        self.add(handle)
+
+        self.buttons = {}
+        self.current = store.current()
+        self.build_tabs()
+        outer.show_all()
+
+    def control(self, text, cls, callback, tip=None):
+        b = Gtk.Button(label=text)
+        b.get_style_context().add_class("ctl")
+        b.get_style_context().add_class(cls)
+        b.connect("clicked", callback)
+        if tip:
+            b.set_tooltip_text(tip)
+        return b
+
+    def start(self):
+        self.show_all()
+        self.launch(self.current)
+        GLib.timeout_add(80, self.follow)
+        if self.updater:
+            GLib.timeout_add_seconds(5, lambda: self.check_update() and False)  # once at start
+            GLib.timeout_add_seconds(6 * 3600, self.check_update)
+
+    # ----- tabs -----
+
+    def build_tabs(self):
+        for child in self.box.get_children():
+            child.destroy()
+        self.buttons = {}
+        for key in self.store.tabs():
+            text = self.store.label(key)
+            b = Gtk.ToggleButton()
+            # long names shrink to "..."; the full name is in the tooltip
+            label = Gtk.Label(label=text, ellipsize=Pango.EllipsizeMode.END)
+            label.set_width_chars(min(len(text), 10))  # "Account 12" stays readable
+            label.set_max_width_chars(18)
+            b.add(label)
+            b.set_tooltip_text(text + " (right-click to rename or remove)")
+            b.connect("toggled", self.on_tab, key)
+            b.connect("button-press-event", self.on_click, key)
+            self.box.pack_start(b, False, False, 0)
+            self.buttons[key] = b
+        self.box.show_all()
+        self.set_active_button(self.current)
+
+    def set_active_button(self, key):
+        self.switching = True
+        for k, b in self.buttons.items():
+            b.set_active(k == key)
+        self.switching = False
+
+    def reveal_current(self):
+        b = self.buttons.get(self.current)
+        if b and b.get_allocation().x >= 0:  # not laid out yet otherwise
+            a, adj = b.get_allocation(), self.scroller.get_hadjustment()
+            adj.clamp_page(a.x, a.x + a.width)
+        self.update_arrows()
+        return False
+
+    def update_arrows(self, *_):
+        adj = self.scroller.get_hadjustment()
+        overflow = adj.get_upper() > adj.get_page_size() + 1
+        self.back.set_visible(overflow)
+        self.forward.set_visible(overflow)
+        self.back.set_sensitive(adj.get_value() > 0.5)
+        self.forward.set_sensitive(adj.get_value() + adj.get_page_size() < adj.get_upper() - 0.5)
+
+    def scroll_tabs(self, direction):
+        adj = self.scroller.get_hadjustment()
+        adj.set_value(adj.get_value() + direction * 110)
+
+    def on_wheel(self, _widget, event):
+        ok, dx, dy = event.get_scroll_deltas()
+        if not ok:
+            dx, dy = 0, {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.LEFT: -1,
+                         Gdk.ScrollDirection.DOWN: 1, Gdk.ScrollDirection.RIGHT: 1}.get(event.direction, 0)
+        self.scroll_tabs(dx + dy)
+        return True
+
+    def on_tab(self, button, key):
+        if self.switching:
+            return
+        if key == self.current or self.updating:
+            self.set_active_button(self.current)  # keep the active tab pressed
+            return
+        self.switch_to(key)
+
+    def switch_to(self, key):
+        self.current = key
+        self.store.set_current(key)
+        self.set_active_button(key)
+        self.reveal_current()
+        self.launch(key)
+
+    def add_tab(self, *_):
+        if self.updating:
+            return
+        try:
+            key = self.store.add()
+        except (core.Refused, OSError) as error:
+            self.message("Could not add a tab", str(error))
+            return
+        self.build_tabs()
+        self.switch_to(key)
+
+    def on_click(self, button, event, key):
+        if event.button != 3:
+            return False
+        self.tab_menu(key).popup_at_pointer(event)
+        return True
+
+    def more_menu(self, button):
+        self.tab_menu(self.current).popup_at_widget(
+            button, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def tab_menu(self, key):
+        menu = Gtk.Menu()
+        rename = Gtk.MenuItem(label="Rename tab\u2026")
+        rename.connect("activate", lambda *_: self.rename(key))
+        remove = Gtk.MenuItem(label="Remove tab\u2026" if key != core.FIRST
+                              else "Remove tab (not for the first account)")
+        remove.connect("activate", lambda *_: self.remove_tab(key))
+        remove.set_sensitive(key != core.FIRST and not self.updating)
+        menu.append(rename)
+        menu.append(remove)
+        menu.show_all()
+        self.busy = True
+        menu.connect("deactivate", lambda *_: GLib.timeout_add(300, self.unbusy))
+        menu.attach_to_widget(self, None)
+        self.menu = menu
+        return menu
+
+    def unbusy(self):
+        self.busy = False
+        return False
+
+    # ----- dialogs -----
+
+    def dialog(self, title, text, entry_text=None, ok="OK", must_tick=None, cancel="Cancel"):
+        self.busy = True
+        d = Gtk.Dialog(title=title, transient_for=self, modal=True)
+        d.set_keep_above(True)
+        if cancel:
+            d.add_button(cancel, Gtk.ResponseType.CANCEL)
+        accept = d.add_button(ok, Gtk.ResponseType.OK)
+        area = d.get_content_area()
+        area.set_spacing(10)
+        area.set_border_width(14)
+        area.add(Gtk.Label(label=text, wrap=True, max_width_chars=48, xalign=0))
+        entry = None
+        if entry_text is not None:
+            entry = Gtk.Entry(text=entry_text, activates_default=True, max_length=core.MAX_LABEL)
+            area.add(entry)
+        if must_tick:  # destructive: needs a tick, and Enter means Cancel
+            tick = Gtk.CheckButton(label=must_tick)
+            tick.connect("toggled", lambda t: accept.set_sensitive(t.get_active()))
+            accept.set_sensitive(False)
+            accept.get_style_context().add_class("destructive-action")
+            area.add(tick)
+            d.set_default_response(Gtk.ResponseType.CANCEL)
+        else:
+            d.set_default_response(Gtk.ResponseType.OK)
+        d.show_all()
+        response = d.run()
+        value = entry.get_text().strip() if entry else None
+        d.destroy()
+        self.busy = False
+        return response == Gtk.ResponseType.OK, value
+
+    def message(self, title, text):
+        self.dialog(title, text, cancel=None)
+
+    def rename(self, key):
+        ok, new = self.dialog("Rename tab", "Tab name (leave empty for the default):",
+                              self.store.label(key), "Rename")
+        if ok:
+            try:
+                self.store.rename(key, new)
+            except (core.Refused, OSError) as error:
+                self.message("Could not rename", str(error))
+                return
+            self.build_tabs()
+
+    def remove_tab(self, key):
+        if key == core.FIRST or self.updating:
+            return
+        label = self.store.label(key)
+        ok, _ = self.dialog(
+            "Remove tab",
+            f"Remove the tab \"{label}\"?\n\nThis deletes this account's sign-in and codes from "
+            "this computer. It cannot be undone.\n\nCodes that were never synced to a Proton "
+            "account are lost for good, and you may be locked out of the sites that use them. "
+            "Export them first (in the app's settings) if you are not sure.",
+            ok="Remove tab", must_tick="I understand that unsynced codes are lost for good")
+        if not ok or not self.wait_for_other_copies():
+            return
+        running = key == self.current
+        if running and not self.stop_app():
+            self.message("Not removed", "The app did not close, so nothing was deleted.")
+            return
+        try:
+            self.store.remove(key)
+        except (core.Refused, OSError) as error:
+            self.message("Not removed", str(error))
+        if running:
+            self.current = key if key in self.store.tabs() else core.FIRST
+        self.build_tabs()
+        if running:
+            self.store.set_current(self.current)
+            self.launch(self.current)
+
+    # ----- the app process -----
+
+    def wait_for_other_copies(self):
+        """Ask the user to close a copy we did not start. We never close it for them."""
+        while core.other_copies(self.app, self.proc.pid if self.proc else None):
+            ok, _ = self.dialog(
+                "Proton Authenticator is already open",
+                "Another copy of Proton Authenticator is running. Only one can run at a time.\n\n"
+                "Please close it yourself, then press \"Try again\".", ok="Try again")
+            if not ok:
+                return False
+        return True
+
+    def stop_app(self):
+        if not core.stop_started(self.proc, self.app):
+            return False
+        self.proc = None
+        return True
+
+    def live_state(self):
+        """Current window size/position in the app's own .window-state.json format."""
+        win = self.app_window()
+        geo = self.geometry(win) if win else None
+        if not geo:
+            return None
+        x, y, w, h = geo
+        ext = run("xprop", "-id", win, "_NET_FRAME_EXTENTS").stdout
+        left = top = 0
+        if "=" in ext:  # app saves the frame's corner, xdotool reports the inside corner
+            left, _r, top, _b = (int(v) for v in ext.split("=")[1].split(","))
+        return {"width": w, "height": h, "x": x - left, "y": y - top,
+                "prev_x": x - left, "prev_y": y - top, "maximized": False,
+                "visible": True, "decorated": False, "fullscreen": False}
+
+    def show_cover(self):
+        """Freeze-frame of the current account, shown until the next one has drawn."""
+        win = self.app_window()
+        geo = self.geometry(win) if win else None
+        if not geo:
+            return
+        x, y, w, h = geo
+        gw = self.foreign(win)
+        pix = Gdk.pixbuf_get_from_window(gw, 0, 0, w, h) if gw else None
+        if not pix:
+            return
+        c = Gtk.Window(type=Gtk.WindowType.POPUP)
+        c.set_keep_above(True)
+        c.add(Gtk.Image.new_from_pixbuf(pix))
+        c.move(x, y)
+        c.resize(w, h)
+        c.show_all()
+        self.cover, self.cover_seen = c, 0
+
+    def drop_cover(self):
+        if self.cover:
+            self.cover.destroy()
+            self.cover = None
+
+    def launch(self, key):
+        if not self.wait_for_other_copies():
+            self.destroy()
+            return
+        state = None
+        if self.proc:
+            self.drop_cover()
+            self.show_cover()
+            self.present()  # keep the tab bar on top of the cover
+            state = self.live_state()
+        if not self.stop_app():
+            self.drop_cover()
+            self.message("Could not switch", "The app did not close. Close it and try again.")
+            return
+        self.pending_pos, self.pos_ticks = None, 0
+        self.parent_xid = None
+        self.adopt_tries = 0
+        self.missing = 0
+        try:
+            if state:  # the next tab opens at the size and position the last one had
+                self.store.write_window_state(key, state)
+                self.pending_pos = (state["x"], state["y"])  # the desktop may place it elsewhere
+            env = dict(self.store.env_for(key), GDK_BACKEND="x11")
+            self.proc = subprocess.Popen([self.app], env=env, start_new_session=True,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (core.Refused, OSError) as error:
+            self.drop_cover()
+            self.message("Could not open the app", str(error))
+            self.destroy()
+
+    def quit(self, *_):
+        self.drop_cover()
+        self.stop_app()  # only the process we started
+        Gtk.main_quit()
+
+    # ----- updates -----
+
+    def check_update(self):
+        def work():
+            r = run(self.updater, "--check")
+            GLib.idle_add(self.show_update, r.stdout.strip() if r.returncode == 0 else None)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def show_update(self, version):
+        self.new_version = version
+        self.upd.set_label(f"\u2b06 Update to {version}" if version else "")
+        self.upd.set_tooltip_text("Updates through pacman. Tabs and accounts stay as they are.")
+        self.upd.set_visible(bool(version))
+        return False
+
+    def do_update(self, *_):
+        ok, _ = self.dialog("Update Proton Authenticator",
+                            f"Install version {self.new_version}? The app closes for a moment, "
+                            "then reopens on this tab. Your tabs and accounts are not touched.",
+                            ok="Update")
+        if not ok or not self.stop_app():
+            return
+        self.updating = True
+        self.upd.set_label("Updating\u2026")
+        self.upd.set_sensitive(False)
+
+        def work():
+            r = run(self.updater)
+            GLib.idle_add(self.update_done, r.returncode)
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_done(self, _code):
+        self.upd.set_sensitive(True)
+        self.updating = False
+        self.launch(self.current)
+        self.check_update()  # hides the button if it worked, keeps it if not
+        return False
+
+    # ----- window following -----
+
+    def foreign(self, win):
+        return GdkX11.X11Window.foreign_new_for_display(GdkX11.X11Display.get_default(), int(win))
+
+    def app_window(self):
+        if not self.proc:
+            return ""
+        for pid in [self.proc.pid, *core.descendants(self.proc.pid)]:
+            ids = xdo("search", "--onlyvisible", "--pid", str(pid)).split()
+            if ids:
+                return ids[-1]
+        return ""
+
+    def do_min(self, *_):
+        win = self.app_window()
+        if win:
+            xdo("windowminimize", win)
+
+    def do_max(self, *_):
+        win = self.app_window()
+        if not win:
+            return
+        if self.restore_geo:  # restore
+            x, y, w, h = self.restore_geo
+            self.restore_geo = None
+        else:  # fill the work area, leaving room for this bar
+            wa = run("xprop", "-root", "_NET_WORKAREA").stdout
+            if "=" not in wa:
+                return
+            self.restore_geo = self.geometry(win)
+            x, y, w, h = (int(v) for v in wa.split("=")[1].split(",")[:4])
+            y, h = y + BAR_H, h - BAR_H
+        xdo("windowsize", win, str(w), str(h))
+        xdo("windowmove", win, str(x), str(y))
+
+    def hide_title_bar(self, win):
+        if self.frame_top(win) > 0:
+            fw = self.foreign(win)
+            if fw:  # sets the standard "no title bar" window hint
+                fw.set_decorations(Gdk.WMDecoration(0))
+
+    def adopt(self, win):
+        """Turn a fresh app window into 'our' window: no title bar, bar stacked on it, same colors."""
+        self.hide_title_bar(win)
+        if self.parent_xid != win and self.get_window():
+            fw = self.foreign(win)
+            if fw:
+                self.get_window().set_transient_for(fw)
+                self.parent_xid = win
+        if self.theme_rgb is None:
+            fw = self.foreign(win)
+            pix = Gdk.pixbuf_get_from_window(fw, 0, 0, fw.get_width(), 4) if fw else None
+            if pix:
+                px = pix.get_pixels()
+                rgb = tuple(px[2 * pix.get_n_channels() + i] for i in range(3))  # a pixel near the corner
+                if sum(rgb) > 0 or self.adopt_tries > 25:
+                    self.theme_rgb = rgb
+                    self.theme.load_from_data(theme_css(rgb))
+            self.adopt_tries += 1
+
+    def frame_top(self, win):
+        ext = run("xprop", "-id", win, "_NET_FRAME_EXTENTS").stdout
+        return int(ext.split("=")[1].split(",")[2]) if "=" in ext else 0
+
+    def geometry(self, win):
+        g = dict(line.split("=") for line in
+                 xdo("getwindowgeometry", "--shell", win).splitlines() if "=" in line)
+        return (int(g["X"]), int(g["Y"]), int(g["WIDTH"]), int(g["HEIGHT"])) if g else None
+
+    def edge_mode(self, x):
+        w = self.get_size()[0]
+        return "left" if x < EDGE else "right" if x > w - EDGE else "move"
+
+    def drag_start(self, widget, event):
+        if event.button != 1:
+            return False
+        if event.type == Gdk.EventType._2BUTTON_PRESS:
+            self.do_max()
+            return True
+        win = self.app_window()
+        geo = self.geometry(win) if win else None
+        if geo:
+            self.drag = (win, self.edge_mode(event.x), event.x_root, event.y_root, geo)
+        return True
+
+    def drag_motion(self, widget, event):
+        if not self.drag:
+            name = {"left": "w-resize", "right": "e-resize"}.get(self.edge_mode(event.x), "grab")
+            widget.get_window().set_cursor(Gdk.Cursor.new_from_name(widget.get_display(), name))
+            return False
+        win, mode, x0, y0, (x, y, w, h) = self.drag
+        dx, dy = int(event.x_root - x0), int(event.y_root - y0)
+        if mode == "move":
+            target = (x + dx, y + dy, w, h)
+        elif mode == "right":
+            target = (x, y, max(320, w + dx), h)
+        else:
+            nw = max(320, w - dx)
+            target = (x + w - nw, y, nw, h)
+        if self.drag_target is None:
+            GLib.timeout_add(16, self.drag_apply)
+        self.drag_target = (win, target)
+        return True
+
+    def drag_apply(self):
+        if not self.drag_target:
+            return False
+        win, (x, y, w, h) = self.drag_target
+        self.drag_target = None
+        xdo("windowmove", win, str(x), str(y))
+        xdo("windowsize", win, str(w), str(h))
+        bh = max(BAR_H, self.get_size()[1])
+        self.move(x, max(0, y - self.frame_top(win) - bh))
+        self.resize(w, BAR_H)
+        return False
+
+    def drag_end(self, widget, event):
+        if self.drag_target:
+            self.drag_apply()
+        self.drag = None
+        return True
+
+    def follow(self):
+        if self.drag or self.busy or self.updating:
+            return True
+        if self.proc and self.proc.poll() is not None:
+            self.destroy()  # app closed, close the bar too
+            return False
+        win = self.app_window()
+        if self.cover:
+            self.cover_seen = self.cover_seen + 1 if win else 0
+            if win:
+                self.hide_title_bar(win)  # the snapshot does not reach that far up
+            if self.cover_seen * 80 >= COVER_MS:  # new window has had time to draw
+                self.drop_cover()
+            elif self.cover_seen > 0:
+                xdo("windowraise", str(self.cover.get_window().get_xid()))
+            return True
+        if not win:
+            self.missing += 1
+            if self.missing > 3:
+                self.hide()
+            return True
+        self.missing = 0
+        self.adopt(win)
+        if self.pending_pos:
+            geo = self.geometry(win)
+            self.pos_ticks += 1
+            if geo and geo[:2] != self.pending_pos:
+                xdo("windowmove", win, *map(str, self.pending_pos))
+            elif self.pos_ticks > 12:  # held in place for about a second
+                self.pending_pos = None
+            if self.pos_ticks > 40:
+                self.pending_pos = None
+        geo = self.geometry(win)
+        if not geo:
+            return True
+        x, y, w, _h = geo
+        h = max(BAR_H, self.get_size()[1])
+        self.move(x, max(0, y - self.frame_top(win) - h))
+        self.resize(w, BAR_H)
+        if not self.get_visible():
+            self.show()
+        return True
+
+
+def check_dependencies():
+    missing = [tool for tool in ("xdotool", "xprop") if not shutil.which(tool)]
+    if missing:
+        fail(f"Missing: {', '.join(missing)}.\n" + install_help())
+
+
+def main():
+    check_dependencies()
+    app = find_app()
+    if not app:
+        fail("Proton Authenticator was not found on your PATH.\n"
+             "Install the .deb, .rpm or AUR package. The Flatpak is not supported.")
+    if sys.argv[1:] == ["--check"]:
+        print("All needed programs are present.\nApp:", app)
+        return 0
+    if not os.environ.get("DISPLAY") or not Gtk.init_check()[0]:
+        fail("No X display. On Wayland, XWayland must be enabled.")
+    try:
+        store = core.Store()
+        os.makedirs(store.state, mode=0o700, exist_ok=True)
+        lock = open(os.path.join(store.state, "lock"), "a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fail("The tab bar is already running.")
+    except (core.Refused, OSError) as error:
+        fail(f"Could not start: {error}")
+    bar = Bar(app, store, find_updater())
+    bar.connect("destroy", bar.quit)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: bar.destroy() or False)
+    GLib.idle_add(lambda: bar.start() and False)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

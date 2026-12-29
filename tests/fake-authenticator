@@ -1,0 +1,21 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 AkiQ1776
+"""Harmless stand-in for the app: one window showing which data folder it was given."""
+import os
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib  # noqa: E402
+
+GLib.set_prgname("fake-authenticator")
+data = os.environ.get("XDG_DATA_HOME") or os.path.join(os.environ["HOME"], ".local/share")
+os.makedirs(os.path.join(data, "me.proton.authenticator"), exist_ok=True)
+with open(os.path.join(data, "me.proton.authenticator", "fake-db"), "a") as f:
+    f.write("run\n")
+w = Gtk.Window(title="Fake Authenticator")
+w.set_default_size(700, 420)
+w.move(150, 120)
+w.add(Gtk.Label(label="FAKE APP\n" + data.replace(os.environ["HOME"], "~"), wrap=True))
+w.connect("destroy", Gtk.main_quit)
+w.show_all()
+Gtk.main()
